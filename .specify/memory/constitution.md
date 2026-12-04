@@ -1,8 +1,8 @@
 <!--
 Sync Impact Report:
-- Version change: 1.2.0 -> 1.3.0
-- Modified principles: VI. Production Code Purity & Test Isolation (aligned with single-path rule)
-- Added sections: VII. Single-Path Success Logic (No Conditional Library Imports or Fallbacks); Single-Path Verification standard
+- Version change: 1.3.0 -> 1.4.0
+- Modified principles: None
+- Added sections: VIII. Docker Image Lifecycle & Disk Hygiene; Docker Image Cleanup verification standard
 - Removed sections: None
 - Templates requiring updates: ✅ None (.specify/templates/plan-template.md, spec-template.md, tasks-template.md already align dynamically)
 - Follow-up TODOs: None
@@ -38,6 +38,11 @@ All standalone or utility scripts developed to support operations must be placed
 
 **Rationale:** Dual-path conditional logic (`if LIB_AVAILABLE ... else ...`) and fallback branches double maintenance surface area, hide missing dependencies in deployment environments, create divergent behavior between environments, and mask operational failures. Enforcing a single canonical code path guarantees deterministic behavior and fail-fast visibility.
 
+### VIII. Docker Image Lifecycle & Disk Hygiene
+- **Post-Build Image Cleanup:** Whenever any Docker image is rebuilt, the old image version (previous tag or dangling `<none>` image) MUST be removed immediately after the new build succeeds (e.g., via `docker rmi <old_image_id>` or `docker image prune -f`).
+
+**Rationale:** Retaining superseded or dangling Docker images across iterative builds rapidly consumes host disk space and can cause build or runtime failures due to storage exhaustion.
+
 ## Verification & Architecture Standards
 
 - **Database Consistency:** Interaction with the LTV Cone of Uncertainty (`ltv_database.db`) must go exclusively through designated manager scripts in `skills/`. No manual/arbitrary queries that corrupt the LTV schema.
@@ -46,6 +51,7 @@ All standalone or utility scripts developed to support operations must be placed
 - **Production Purity Verification:** Code reviews and CI quality gates MUST inspect production modules under `src/` to ensure zero mock fallbacks, hardcoded dummy tokens, or simulated test pathways are merged.
 - **Single-Path Verification:** Code reviews and CI checks MUST verify that `src/` contains zero `try/except ImportError` guards, zero `*_AVAILABLE` feature-detection flags, and zero secondary fallback algorithms.
 - **Hermetic Test Verification:** Automated test execution MUST pass without requiring outbound internet access or external third-party network services.
+- **Docker Image Cleanup:** Any workflow, script, or agent action that rebuilds a Docker image MUST verify that the new image is built successfully before removing the superseded image version, and confirm disk space is reclaimed.
 
 ## Governance
 
@@ -53,4 +59,4 @@ This Constitution acts as the primary compass for all AI agents operating within
 All pull requests, implementations, and design specifications must be verified against these principles prior to execution.
 Amendments require clear documentation, rationalized SemVer version bumps (MAJOR for breaking governance redefinitions, MINOR for new principles/sections, PATCH for wording clarifications), and propagation to dependent templates.
 
-**Version**: 1.3.0 | **Ratified**: 2026-07-24 | **Last Amended**: 2026-11-15
+**Version**: 1.4.0 | **Ratified**: 2026-07-24 | **Last Amended**: 2026-12-04

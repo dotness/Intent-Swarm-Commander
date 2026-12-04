@@ -62,3 +62,7 @@ These rules apply to all AI agents working within this repository.
 ## Script Organization Rules
 
 - **Script Location**: AI Agents MUST create any new standalone or utility scripts in the `scripts/` directory at the project root. Do not create Python scripts or other executable scripts directly in the project root directory.
+
+## Docker Image Rules
+
+- **Post-Build Cleanup**: Whenever any Docker image is rebuilt, after the build succeeds, MUST remove the old image version (e.g., `docker rmi <old_image_id>` or `docker image prune -f`) so the host does not run out of disk space.
