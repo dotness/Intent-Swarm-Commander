@@ -25,3 +25,12 @@ class DomainFacade:
         """Validate that the user context has the required JWT scope."""
         if not verify_scope(self.user, scope):
             raise PermissionError(f"Missing required scope: {scope}")
+
+    def assert_project_access(self, project_id: str) -> None:
+        """Enforce tenant/theater isolation when token carries project restrictions."""
+        token_project = self.user.get("project_id")
+        if token_project and token_project != project_id:
+            raise PermissionError(f"Access denied for project_id={project_id}")
+        allowed_projects = self.user.get("allowed_projects")
+        if isinstance(allowed_projects, (list, tuple, set)) and project_id not in allowed_projects:
+            raise PermissionError(f"Access denied for project_id={project_id}")

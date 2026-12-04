@@ -46,3 +46,7 @@ test-results/
 # Generated Documents
 *.pdf
 
+# Signing keys
+*.pem
+config/keys/
+

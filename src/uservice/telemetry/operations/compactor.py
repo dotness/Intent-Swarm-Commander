@@ -22,11 +22,17 @@ from src.uservice.telemetry.models.contract.events import SwarmTelemetryEvent
 logger = logging.getLogger(__name__)
 
 
+def _normalize_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def _event_to_row(event: SwarmTelemetryEvent) -> dict[str, Any]:
-    ts = event.timestamp.astimezone(timezone.utc)
+    ts = _normalize_utc(event.timestamp)
+    ingested_ts = _normalize_utc(event.ingested_at) if event.ingested_at is not None else ts
     return {
         "event_id": str(event.event_id),
         "timestamp": ts.isoformat(),
+        "ingested_at": ingested_ts.isoformat(),
         "timestamp_us": int(ts.timestamp() * 1_000_000),
         "project_id": event.project_id,
         "swarm_id": str(event.swarm_id),
@@ -48,12 +54,23 @@ def _event_to_row(event: SwarmTelemetryEvent) -> dict[str, Any]:
     }
 
 
+def _parse_optional_dt(val: Any, default: datetime) -> datetime:
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return _normalize_utc(datetime.fromisoformat(val.replace("Z", "+00:00")))
+    if isinstance(val, datetime):
+        return _normalize_utc(val)
+    return default
+
+
 def write_parquet_bytes(rows: list[dict[str, Any]]) -> bytes:
     """Serialize normalized telemetry rows into Apache Parquet bytes with snappy compression."""
     schema = pa.schema(
         [
             ("event_id", pa.string()),
             ("timestamp", pa.timestamp("us", tz="UTC")),
+            ("ingested_at", pa.timestamp("us", tz="UTC")),
             ("project_id", pa.string()),
             ("swarm_id", pa.string()),
             ("drone_id", pa.string()),
@@ -77,13 +94,15 @@ def write_parquet_bytes(rows: list[dict[str, Any]]) -> bytes:
     for r in rows:
         ts_val = r["timestamp"]
         if isinstance(ts_val, str):
-            ts_dt = datetime.fromisoformat(ts_val.replace("Z", "+00:00"))
+            ts_dt = _normalize_utc(datetime.fromisoformat(ts_val.replace("Z", "+00:00")))
         else:
-            ts_dt = ts_val
+            ts_dt = _normalize_utc(ts_val)
+        ingested_dt = _parse_optional_dt(r.get("ingested_at"), ts_dt)
         parsed_rows.append(
             {
                 **r,
                 "timestamp": ts_dt,
+                "ingested_at": ingested_dt,
             }
         )
     cols = {field.name: [row.get(field.name) for row in parsed_rows] for field in schema}
@@ -99,9 +118,11 @@ def read_parquet_bytes(data: bytes) -> list[dict[str, Any]]:
     rows = table.to_pylist()
     for r in rows:
         if isinstance(r.get("timestamp"), datetime):
-            ts = r["timestamp"].astimezone(timezone.utc)
+            ts = _normalize_utc(r["timestamp"])
             r["timestamp_us"] = int(ts.timestamp() * 1_000_000)
             r["timestamp"] = ts.isoformat()
+        if isinstance(r.get("ingested_at"), datetime):
+            r["ingested_at"] = _normalize_utc(r["ingested_at"]).isoformat()
     return rows
 
 

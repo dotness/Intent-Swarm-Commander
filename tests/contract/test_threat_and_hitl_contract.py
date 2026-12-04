@@ -121,6 +121,9 @@ async def test_threat_crud_and_outage_returns_500(
                 async def list_objects(self, *args, **kwargs):
                     raise MinioUnavailableError("Simulated MinIO outage")
 
+                async def list_prefixes(self, *args, **kwargs):
+                    raise MinioUnavailableError("Simulated MinIO outage")
+
             tok_analytics = await issue_jit_credential(
                 agent_name="analyst-1",
                 scopes=["analytics:read"],

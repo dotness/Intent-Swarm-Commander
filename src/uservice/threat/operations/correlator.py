@@ -229,6 +229,8 @@ class TargetCorrelator:
         target = rows[0]["e"]
         observations = []
         for obs in rows[0].get("observations", []):
+            if not isinstance(obs, dict) or not obs.get("event_id"):
+                continue
             ev_id = str(obs["event_id"])
             item = dict(obs)
             item["snapshot_proxy_url"] = f"/api/v1/analytics/detections/{ev_id}/snapshot?project_id={project_id}"
@@ -282,7 +284,7 @@ class TargetCorrelator:
             new_target_id = str(uuid.uuid4())
             cypher = """
             /* SPLIT_EVENT */
-            MATCH (d:DetectionEvent {event_id: $event_id, project_id: $project_id})-[old_r:ATTRIBUTED_TO]->(old_e:TargetEntity {target_id: $old_target_id})
+            MATCH (d:DetectionEvent {event_id: $event_id, project_id: $project_id})-[old_r:ATTRIBUTED_TO]->(old_e:TargetEntity {target_id: $old_target_id, project_id: $project_id})
             DELETE old_r
             MERGE (p:TacticalProject {project_id: $project_id})
             CREATE (new_e:TargetEntity {
@@ -346,3 +348,29 @@ class TargetCorrelator:
         if project_id and det.get("project_id") != project_id:
             return None
         return det
+
+    async def get_target_ids_for_events(
+        self,
+        project_id: str,
+        event_ids: list[str],
+    ) -> dict[str, str]:
+        """Batch-resolve correlated TargetEntity IDs keyed by DetectionEvent event_id."""
+        unique_ids = sorted({str(eid) for eid in event_ids if eid})
+        if not unique_ids:
+            return {}
+        cypher = """
+        MATCH (d:DetectionEvent)-[r:ATTRIBUTED_TO]->(e:TargetEntity {project_id: $project_id})
+        WHERE d.event_id IN $event_ids
+        RETURN d.event_id AS event_id, e.target_id AS target_id
+        """
+        rows = await self.graph_client.execute_read(
+            cypher,
+            {"project_id": project_id, "event_ids": unique_ids},
+        )
+        mapping: dict[str, str] = {}
+        for row in rows:
+            eid = row.get("event_id")
+            tid = row.get("target_id")
+            if eid and tid:
+                mapping[str(eid)] = str(tid)
+        return mapping

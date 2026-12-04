@@ -366,6 +366,16 @@ class ThreatFacade(DomainFacade):
         correlator = TargetCorrelator(graph_client=self.graph_client)
         return await correlator.get_detection_snapshot_info(event_id=event_id, project_id=project_id)
 
+    async def get_target_ids_for_events(
+        self,
+        project_id: str,
+        event_ids: list[str],
+    ) -> dict[str, str]:
+        """Batch-resolve correlated target_id mappings for detection event IDs."""
+        self._require_any_scope("analytics:read", "threat:read")
+        correlator = TargetCorrelator(graph_client=self.graph_client)
+        return await correlator.get_target_ids_for_events(project_id=project_id, event_ids=event_ids)
+
     async def review_target(
         self,
         target_id: str,

@@ -55,6 +55,7 @@ class TelemetryIngestor:
         raw_str = payload.decode("utf-8") if isinstance(payload, bytes) else payload
         event = SwarmTelemetryEvent.model_validate_json(raw_str)
         validate_topic_matches_event(topic, event)
+        event = event.with_ingested_now()
 
         if not self.live_store.record_event(event):
             return False

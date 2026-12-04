@@ -212,19 +212,49 @@ class LocalFilesystemS3Client:
         self,
         Bucket: str,
         Prefix: str = "",
+        Delimiter: str | None = None,
+        MaxKeys: int | None = None,
         ContinuationToken: str | None = None,
     ) -> dict[str, Any]:
         self._check_available()
         bucket_dir = self.root / Bucket
         if not bucket_dir.is_dir():
-            return {"Contents": [], "IsTruncated": False}
-        contents = []
+            return {"Contents": [], "CommonPrefixes": [], "IsTruncated": False}
+
+        contents: list[dict[str, Any]] = []
+        prefix_set: set[str] = set()
         for path in sorted(bucket_dir.rglob("*")):
-            if path.is_file():
-                rel = path.relative_to(bucket_dir).as_posix()
-                if rel.startswith(Prefix):
-                    contents.append({"Key": rel, "Size": path.stat().st_size})
-        return {"Contents": contents, "IsTruncated": False}
+            if not path.is_file():
+                continue
+            rel = path.relative_to(bucket_dir).as_posix()
+            if not rel.startswith(Prefix):
+                continue
+            remainder = rel[len(Prefix) :]
+            if Delimiter and Delimiter in remainder:
+                child = Prefix + remainder.split(Delimiter, 1)[0] + Delimiter
+                prefix_set.add(child)
+            else:
+                contents.append({"Key": rel, "Size": path.stat().st_size})
+
+        common_prefixes = [{"Prefix": p} for p in sorted(prefix_set)]
+        start_idx = int(ContinuationToken) if ContinuationToken else 0
+        if MaxKeys is not None and MaxKeys >= 0:
+            sliced = contents[start_idx : start_idx + MaxKeys]
+            is_truncated = (start_idx + len(sliced)) < len(contents)
+            next_token = str(start_idx + len(sliced)) if is_truncated else None
+        else:
+            sliced = contents[start_idx:]
+            is_truncated = False
+            next_token = None
+
+        resp: dict[str, Any] = {
+            "Contents": sliced,
+            "CommonPrefixes": common_prefixes,
+            "IsTruncated": is_truncated,
+        }
+        if next_token is not None:
+            resp["NextContinuationToken"] = next_token
+        return resp
 
 
 @pytest.fixture
@@ -454,6 +484,23 @@ class InMemoryMemgraphDriver:
                 out.append({"t": copy.deepcopy(z)})
             return out
 
+        if "MATCH (d:DetectionEvent" in q and "d.event_id IN $event_ids" in q:
+            pid = params.get("project_id")
+            wanted = {str(eid) for eid in (params.get("event_ids") or [])}
+            results = []
+            for eid in wanted:
+                attr = self.attributions.get(eid)
+                det = self.detections.get(eid)
+                if not attr or not det:
+                    continue
+                target = self.targets.get(attr["target_id"])
+                if not target:
+                    continue
+                if pid and target.get("project_id") != pid:
+                    continue
+                results.append({"event_id": eid, "target_id": attr["target_id"]})
+            return results
+
         if "MATCH (d:DetectionEvent" in q and "event_id" in params:
             det = self.detections.get(params["event_id"])
             return [{"d": copy.deepcopy(det)}] if det else []
@@ -531,6 +578,7 @@ async def sqlite_db_session():
     import src.uservice.swarm.models.storage.instance  # noqa: F401
     import src.uservice.telemetry.models.storage.live_state  # noqa: F401
     import src.uservice.corridor.models.storage.survey  # noqa: F401
+    import src.uservice.analytics.models.storage.outbox  # noqa: F401
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

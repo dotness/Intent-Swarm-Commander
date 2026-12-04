@@ -369,6 +369,119 @@ async function emergencyAbortCorridorSurvey(swarmId, surveyId, rationale = null,
     return _postCorridorOverride(swarmId, surveyId, 'emergency-abort', rationale, projectId);
 }
 
+async function fetchAarReplay(payload = {}) {
+    const projectId = payload.project_id || getActiveProjectId();
+    const res = await fetch(`${API_BASE}/analytics/aar`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            ...window.authManager.getAuthHeader()
+        },
+        body: JSON.stringify({
+            project_id: projectId,
+            query_type: payload.query_type || 'track',
+            swarm_id: payload.swarm_id || null,
+            drone_id: payload.drone_id || null,
+            from_ts: payload.from_ts || null,
+            to_ts: payload.to_ts || null,
+            limit: payload.limit || 5000,
+            bucket_seconds: payload.bucket_seconds || 5,
+            categories: payload.categories || null,
+            skew_threshold_s: payload.skew_threshold_s || 2.0,
+            gap_seconds: payload.gap_seconds || 60.0
+        })
+    });
+    if (res.status === 401) { window.authManager.clearSession(); throw new Error("Unauthorized"); }
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || err.error || "Replay query failed");
+    }
+    const json = await res.json();
+    return json.data || json;
+}
+
+async function fetchReplayWindows({ projectId = getActiveProjectId(), swarmId = null, gapSeconds = 60.0 } = {}) {
+    return fetchAarReplay({
+        project_id: projectId,
+        query_type: 'windows',
+        swarm_id: swarmId,
+        gap_seconds: gapSeconds,
+        limit: 100
+    });
+}
+
+async function fetchArchivalStatus(projectId = getActiveProjectId()) {
+    const params = new URLSearchParams();
+    if (projectId) params.set('project_id', projectId);
+    const res = await fetch(`${API_BASE}/analytics/archival/status?${params.toString()}`, {
+        headers: window.authManager.getAuthHeader()
+    });
+    if (res.status === 401) { window.authManager.clearSession(); throw new Error("Unauthorized"); }
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || err.error || "Failed to fetch archival status");
+    }
+    const json = await res.json();
+    return json.data || json;
+}
+
+async function fetchReplayCorridors({ projectId = getActiveProjectId(), swarmId = null, fromTs = null, toTs = null } = {}) {
+    const params = new URLSearchParams({ project_id: projectId });
+    if (swarmId) params.set('swarm_id', swarmId);
+    if (fromTs) params.set('from_ts', fromTs);
+    if (toTs) params.set('to_ts', toTs);
+    const res = await fetch(`${API_BASE}/analytics/replay/corridors?${params.toString()}`, {
+        headers: window.authManager.getAuthHeader()
+    });
+    if (res.status === 401) { window.authManager.clearSession(); throw new Error("Unauthorized"); }
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || err.error || "Failed to fetch corridor replay overlays");
+    }
+    const json = await res.json();
+    return json.data || json;
+}
+
+async function exportAarBundle({
+    projectId = getActiveProjectId(),
+    swarmId = null,
+    droneId = null,
+    fromTs,
+    toTs
+} = {}) {
+    const res = await fetch(`${API_BASE}/analytics/aar/export`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            ...window.authManager.getAuthHeader()
+        },
+        body: JSON.stringify({
+            project_id: projectId,
+            swarm_id: swarmId || null,
+            drone_id: droneId || null,
+            from_ts: fromTs,
+            to_ts: toTs
+        })
+    });
+    if (res.status === 401) { window.authManager.clearSession(); throw new Error("Unauthorized"); }
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || err.error || `Audit bundle export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get('Content-Disposition') || '';
+    const match = disp.match(/filename="([^"]+)"/);
+    const rawName = match ? match[1] : `isc-audit-bundle-${Date.now()}.zip`;
+    const baseName = rawName.split(/[\\/]/).pop() || `isc-audit-bundle-${Date.now()}.zip`;
+    const filename = baseName.replace(/[^A-Za-z0-9._-]/g, '_');
+    return {
+        blob,
+        filename,
+        bundleId: res.headers.get('X-Bundle-Id') || '',
+        keyId: res.headers.get('X-Bundle-Key-Id') || ''
+    };
+}
+
 window.ApiClient = Object.assign(window.ApiClient || {}, {
     getActiveProjectId,
     fetchSwarms,
@@ -385,6 +498,12 @@ window.ApiClient = Object.assign(window.ApiClient || {}, {
     reviewTarget,
     fetchSnapshotBlobUrl,
     fetchAar,
+    fetchAarReplay,
+    fetchReplayWindows,
+    fetchAarWindows: fetchReplayWindows,
+    fetchArchivalStatus,
+    fetchReplayCorridors,
+    exportAarBundle,
     draftSmeacWithCopilot,
     fetchCorridorSurveys,
     fetchCorridorSurveyReport,

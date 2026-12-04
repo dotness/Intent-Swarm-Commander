@@ -12,6 +12,8 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.uservice.analytics.models.storage.outbox import normalize_utc_dt
+from src.uservice.analytics.operations.event_compactor import enqueue_outbox_event
 from src.uservice.analytics.operations.minio_store import MinioStore, validate_object_key
 from src.uservice.base.errors import ISCError, ResourceDoesNotExist
 from src.uservice.corridor.models.contract.schemas import (
@@ -398,10 +400,77 @@ async def ingest_corridor_event(session: AsyncSession, event: SwarmTelemetryEven
         await _ingest_trajectory_event(session, survey, event, payload)
     elif isinstance(payload, CorridorPhasePayload):
         await _ingest_phase_event(survey, payload)
+        enqueue_outbox_event(
+            session,
+            event_id=str(event.event_id),
+            project_id=survey.project_id,
+            swarm_id=str(survey.swarm_instance_id),
+            drone_id=event.drone_id,
+            category="corridor",
+            event_type="corridor_phase",
+            actor_id=event.drone_id or "lead-scout",
+            actor_type="system",
+            source_ts=event.timestamp,
+            ingest_ts=event.ingested_at,
+            order_id=str(survey.smeac_order_id),
+            command_id=str(survey.command_id),
+            survey_id=str(survey.id),
+            summary=f"Corridor survey phase {payload.from_phase} -> {payload.to_phase} ({payload.cumulative_distance_m:.1f}m)",
+            payload={
+                "from_phase": payload.from_phase,
+                "to_phase": payload.to_phase,
+                "cumulative_distance_m": payload.cumulative_distance_m,
+                "flight_status": payload.flight_status,
+            },
+        )
     elif isinstance(payload, CorridorReportPayload):
         await _ingest_report_event(survey, event, payload)
+        enqueue_outbox_event(
+            session,
+            event_id=str(event.event_id),
+            project_id=survey.project_id,
+            swarm_id=str(survey.swarm_instance_id),
+            drone_id=event.drone_id,
+            category="corridor",
+            event_type="corridor_report",
+            actor_id=event.drone_id or "lead-scout",
+            actor_type="system",
+            source_ts=event.timestamp,
+            ingest_ts=event.ingested_at,
+            order_id=str(survey.smeac_order_id),
+            command_id=str(survey.command_id),
+            survey_id=str(survey.id),
+            summary=f"Corridor survey {payload.status}: {payload.completion_reason} ({payload.surveyed_distance_m:.1f}m)",
+            payload={
+                "status": payload.status,
+                "completion_reason": payload.completion_reason,
+                "surveyed_distance_m": payload.surveyed_distance_m,
+                "structural_features": list(payload.structural_features or []),
+            },
+        )
     elif isinstance(payload, CorridorOverridePayload):
         await _ingest_override_event(session, survey, event, payload)
+        enqueue_outbox_event(
+            session,
+            event_id=str(event.event_id),
+            project_id=survey.project_id,
+            swarm_id=str(survey.swarm_instance_id),
+            drone_id=event.drone_id,
+            category="corridor",
+            event_type="corridor_override",
+            actor_id=event.drone_id or "edge-scout",
+            actor_type="system",
+            source_ts=event.timestamp,
+            ingest_ts=event.ingested_at,
+            order_id=str(survey.smeac_order_id),
+            command_id=str(survey.command_id),
+            survey_id=str(survey.id),
+            summary=f"Corridor override confirmed ({payload.override_type} -> {payload.to_phase})",
+            payload={
+                "override_type": payload.override_type,
+                "to_phase": payload.to_phase,
+            },
+        )
 
     survey.updated_at = datetime.now(timezone.utc)
     await session.flush()
@@ -486,7 +555,7 @@ async def apply_operator_override_db(
             actor_type=ActorType.COMMANDER,
             swarm_instance_id=survey.swarm_instance_id,
             resource_id=str(survey.id),
-            details={
+        details={
                 "command_source": "operator_corridor_override",
                 "decision_authority": "commander",
                 "survey_id": str(survey.id),
@@ -497,6 +566,28 @@ async def apply_operator_override_db(
                 "project_id": survey.project_id,
             },
         )
+    )
+    enqueue_outbox_event(
+        session,
+        project_id=survey.project_id,
+        swarm_id=str(survey.swarm_instance_id),
+        drone_id=survey.lead_scout_drone_id,
+        category="corridor",
+        event_type="corridor_override",
+        actor_id=commander_id,
+        actor_type="commander",
+        source_ts=now,
+        ingest_ts=now,
+        order_id=str(survey.smeac_order_id),
+        command_id=str(survey.command_id),
+        survey_id=str(survey.id),
+        summary=f"Commander {commander_id} issued corridor {override_type} ({from_phase} -> {target_phase})",
+        payload={
+            "override_type": override_type,
+            "from_phase": from_phase,
+            "to_phase": target_phase,
+            "rationale": rationale,
+        },
     )
     await session.flush()
     return now
@@ -724,3 +815,160 @@ async def get_snapshot_storage_uri(
     if snap is None or snap.survey_id != survey.id:
         raise ResourceDoesNotExist(f"Snapshot {snapshot_id} not found for corridor survey {survey_id}")
     return survey, snap.snapshot_uri
+
+
+async def get_replay_snapshot_storage_uri(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    survey_id: uuid.UUID,
+    snapshot_id: uuid.UUID,
+) -> tuple[CorridorSurvey, str]:
+    """Validate project + survey + snapshot ownership for Replay BFF proxy access."""
+    survey = await session.get(CorridorSurvey, survey_id)
+    if survey is None or survey.project_id != project_id:
+        raise ResourceDoesNotExist(f"Corridor survey {survey_id} not found for project {project_id}")
+    snap = await session.get(CorridorSnapshot, snapshot_id)
+    if snap is None or snap.survey_id != survey.id:
+        raise ResourceDoesNotExist(f"Snapshot {snapshot_id} not found for corridor survey {survey_id}")
+    return survey, snap.snapshot_uri
+
+
+async def list_replay_corridor_overlays(
+    session: AsyncSession,
+    *,
+    project_id: str,
+    swarm_id: uuid.UUID | None = None,
+    from_ts: datetime | None = None,
+    to_ts: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Query corridor survey overlays (3D path, snapshots, findings, branches) for Replay."""
+    stmt = select(CorridorSurvey).where(CorridorSurvey.project_id == project_id)
+    if swarm_id is not None:
+        stmt = stmt.where(CorridorSurvey.swarm_instance_id == swarm_id)
+    stmt = stmt.order_by(CorridorSurvey.created_at.desc())
+    surveys = list((await session.execute(stmt)).scalars().all())
+    if not surveys:
+        return []
+
+    norm_from = normalize_utc_dt(from_ts) if from_ts is not None else None
+    norm_to = normalize_utc_dt(to_ts) if to_ts is not None else None
+
+    filtered: list[CorridorSurvey] = []
+    for srv in surveys:
+        srv_start = normalize_utc_dt(srv.created_at)
+        srv_end = normalize_utc_dt(srv.completed_at or srv.updated_at or srv.created_at)
+        if norm_from is not None and srv.completed_at is not None and srv_end < norm_from:
+            continue
+        if norm_to is not None and srv_start > norm_to:
+            continue
+        filtered.append(srv)
+
+    if not filtered:
+        return []
+
+    survey_ids = [s.id for s in filtered]
+    snaps = list(
+        (
+            await session.execute(
+                select(CorridorSnapshot)
+                .where(CorridorSnapshot.survey_id.in_(survey_ids))
+                .order_by(CorridorSnapshot.sequence_num.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    findings = list(
+        (
+            await session.execute(
+                select(CorridorFinding)
+                .where(CorridorFinding.survey_id.in_(survey_ids))
+                .order_by(CorridorFinding.detected_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    snaps_by_srv: dict[uuid.UUID, list[CorridorSnapshot]] = {}
+    for s in snaps:
+        snaps_by_srv.setdefault(s.survey_id, []).append(s)
+    findings_by_srv: dict[uuid.UUID, list[CorridorFinding]] = {}
+    for f in findings:
+        findings_by_srv.setdefault(f.survey_id, []).append(f)
+
+    records: list[dict[str, Any]] = []
+    for srv in filtered:
+        srv_snaps = [
+            {
+                "snapshot_id": str(sn.id),
+                "sequence_num": sn.sequence_num,
+                "phase": sn.phase,
+                "captured_at": normalize_utc_dt(sn.captured_at),
+                "rel_x_m": sn.rel_x_m,
+                "rel_y_m": sn.rel_y_m,
+                "rel_z_m": sn.rel_z_m,
+                "heading_deg": sn.heading_deg,
+                "cumulative_distance_m": sn.cumulative_distance_m,
+                "visual_confidence": sn.visual_confidence,
+                "corridor_open": sn.corridor_open,
+                "estimated_width_m": sn.estimated_width_m,
+                "estimated_height_m": sn.estimated_height_m,
+                "analysis_latency_ms": sn.analysis_latency_ms,
+                "snapshot_uri": sn.snapshot_uri,
+                "byte_size": sn.byte_size,
+                "structural_tags": list(sn.structural_tags or []),
+                "image_proxy_url": (
+                    f"/api/v1/analytics/replay/corridors/{srv.id}/snapshots/{sn.id}"
+                    f"?project_id={srv.project_id}"
+                ),
+            }
+            for sn in snaps_by_srv.get(srv.id, [])
+        ]
+        srv_findings = [
+            {
+                "finding_id": str(fn.id),
+                "finding_type": fn.finding_type,
+                "label": fn.label,
+                "confidence": fn.confidence,
+                "matches_mission_interest": fn.matches_mission_interest,
+                "rel_x_m": fn.rel_x_m,
+                "rel_y_m": fn.rel_y_m,
+                "rel_z_m": fn.rel_z_m,
+                "heading_deg": fn.heading_deg,
+                "cumulative_distance_m": fn.cumulative_distance_m,
+                "snapshot_id": str(fn.snapshot_id) if fn.snapshot_id else None,
+                "details": dict(fn.details or {}),
+                "detected_at": normalize_utc_dt(fn.detected_at),
+            }
+            for fn in findings_by_srv.get(srv.id, [])
+        ]
+        records.append(
+            {
+                "survey_id": str(srv.id),
+                "project_id": srv.project_id,
+                "swarm_id": str(srv.swarm_instance_id),
+                "smeac_order_id": str(srv.smeac_order_id),
+                "command_id": str(srv.command_id),
+                "lead_scout_drone_id": srv.lead_scout_drone_id,
+                "staging_hold_drone_ids": list(srv.staging_hold_drone_ids or []),
+                "corridor_descriptor": srv.corridor_descriptor,
+                "requested_distance_m": srv.requested_distance_m,
+                "surveyed_distance_m": srv.surveyed_distance_m,
+                "return_to_origin": srv.return_to_origin,
+                "min_altitude_m": srv.min_altitude_m,
+                "max_altitude_m": srv.max_altitude_m,
+                "status": srv.status,
+                "phase": srv.phase,
+                "completion_reason": srv.completion_reason,
+                "started_at": normalize_utc_dt(srv.created_at),
+                "completed_at": normalize_utc_dt(srv.completed_at) if srv.completed_at else None,
+                "origin_pose": srv.origin_pose,
+                "discovered_path": list(srv.discovered_path or []),
+                "snapshots": srv_snaps,
+                "findings": srv_findings,
+                "unexplored_branches": list(srv.unexplored_branches or []),
+            }
+        )
+    return records

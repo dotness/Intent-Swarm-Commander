@@ -1,6 +1,7 @@
 /* Main dashboard entry point */
 
 let currentSwarmId = null;
+let dashboardMode = "live";
 let lastCopilotDraftRefs = null;
 let telemetryInterval = null;
 let hitlInterval = null;
@@ -18,6 +19,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     window.HitlController.init();
     if (window.CorridorController && typeof window.CorridorController.init === "function") {
         window.CorridorController.init();
+    }
+    if (window.ReplayController && typeof window.ReplayController.init === "function") {
+        window.ReplayController.init({
+            onModeChange: (newMode) => {
+                dashboardMode = newMode;
+                if (newMode === "live") {
+                    pollTelemetry();
+                    refreshTacticalOverlays();
+                    if (window.CorridorController && typeof window.CorridorController.refresh === "function") {
+                        window.CorridorController.refresh();
+                    }
+                }
+            },
+            onSwitchToLiveHitl: () => {
+                dashboardMode = "live";
+                pollTelemetry();
+                pollHitl();
+            }
+        });
     }
     loadHistory();
 
@@ -147,7 +167,7 @@ function selectSwarm(swarmId) {
     // Set polling intervals
     telemetryInterval = setInterval(pollTelemetry, 200); // 5 Hz polling rate per SC-002
     hitlInterval = setInterval(pollHitl, 5000);
-    if (window.CorridorController && typeof window.CorridorController.setSwarm === "function") {
+    if (window.CorridorController && typeof window.CorridorController.setSwarm === "function" && dashboardMode !== "replay") {
         window.CorridorController.setSwarm(swarmId);
     }
 }
@@ -309,7 +329,7 @@ async function handleSmeacSubmit(event) {
         if (result.status === "pending_hitl") {
             pollHitl();
         }
-        if (window.CorridorController && typeof window.CorridorController.refresh === "function") {
+        if (window.CorridorController && typeof window.CorridorController.refresh === "function" && dashboardMode !== "replay") {
             window.CorridorController.refresh();
         }
         
@@ -340,9 +360,10 @@ async function handleSmeacSubmit(event) {
  * Update the telemetry map and roster.
  */
 async function pollTelemetry() {
-    if (!currentSwarmId) return;
+    if (!currentSwarmId || dashboardMode === "replay") return;
     
     const data = await window.ApiClient.fetchTelemetry(currentSwarmId);
+    if (dashboardMode === "replay") return;
     
     // Update Map
     window.MapController.updateDronePositions(currentSwarmId, data.drones);
@@ -422,9 +443,20 @@ async function pollHitl() {
     if (document.getElementById('hitl-modal').open) return;
     
     const data = await window.ApiClient.checkPendingHitl(currentSwarmId);
-    
-    if (data.pending && data.pending.length > 0) {
-        const decision = data.pending[0]; // Handle first pending
+    const pending = Array.isArray(data.pending) ? data.pending : [];
+
+    if (dashboardMode === "replay") {
+        if (window.ReplayController && typeof window.ReplayController.setLiveHitlAlert === "function") {
+            window.ReplayController.setLiveHitlAlert(pending.length > 0 ? pending[0] : null);
+        }
+        return;
+    }
+
+    if (window.ReplayController && typeof window.ReplayController.setLiveHitlAlert === "function") {
+        window.ReplayController.setLiveHitlAlert(null);
+    }
+    if (pending.length > 0) {
+        const decision = pending[0]; // Handle first pending
         window.HitlController.showModal(currentSwarmId, decision, (decId, choice) => {
             logHistory(`HITL Decision ${choice} for command ${decision.command_id}`);
         });
@@ -614,7 +646,7 @@ async function refreshAarPanel() {
  * Refresh Memgraph ThreatZones and correlated TargetEntities onto tactical map.
  */
 async function refreshTacticalOverlays() {
-    if (!window.ApiClient || !window.MapController) return;
+    if (!window.ApiClient || !window.MapController || dashboardMode === "replay") return;
     if (window.authManager && window.authManager.isAuthenticated && !window.authManager.isAuthenticated()) {
         return;
     }
@@ -622,6 +654,7 @@ async function refreshTacticalOverlays() {
     try {
         if (window.ApiClient.fetchThreats && window.MapController.renderThreatZones) {
             const threatRes = await window.ApiClient.fetchThreats();
+            if (dashboardMode === "replay") return;
             window.MapController.renderThreatZones(
                 threatRes.threats,
                 async (threatId, reason) => {
@@ -635,8 +668,10 @@ async function refreshTacticalOverlays() {
                 }
             );
         }
+        if (dashboardMode === "replay") return;
         if (window.ApiClient.fetchTargets && window.MapController.renderTargets) {
             const targets = await window.ApiClient.fetchTargets();
+            if (dashboardMode === "replay") return;
             window.MapController.renderTargets(targets, (targetId) => {
                 window.MapController.openTargetLineageModal(targetId, refreshTacticalOverlays);
             });

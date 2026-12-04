@@ -15,10 +15,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from src.uservice.analytics.api.routes import router as analytics_router
+from src.uservice.analytics.operations.event_compactor import UnifiedEventCompactor
 from src.uservice.analytics.operations.minio_store import MinioStore, MinioUnavailableError
 from src.uservice.corridor.api.routes import router as corridor_router
 from src.uservice.corridor.operations.survey_service import ingest_corridor_event
 from src.uservice.database.engine import async_session, init_db
+from src.uservice.hitl.facade.hitl import HitlFacade
 from src.uservice.smeac.api.routes import router as smeac_router
 from src.uservice.hitl.api.routes import router as hitl_router
 from src.uservice.swarm.api.routes import router as swarm_router
@@ -57,48 +59,30 @@ async def lifespan(app: FastAPI):
             return
         if flight_status == "approaching" and getattr(event, "snapshot_uri", None):
             import uuid
-            from sqlalchemy import select
-            from src.uservice.hitl.models.storage.decision import HitlDecision
 
+            raw_cmd = event.mission_id or event.swarm_id
             try:
-                cmd_uuid = uuid.UUID(str(event.mission_id))
+                cmd_uuid = uuid.UUID(str(raw_cmd))
             except (ValueError, TypeError):
-                cmd_uuid = uuid.UUID(str(event.swarm_id))
+                cmd_uuid = uuid.uuid5(uuid.NAMESPACE_OID, f"{event.project_id}:{event.swarm_id}")
 
             async with async_session() as session:
-                existing = await session.execute(
-                    select(HitlDecision.id).where(
-                        HitlDecision.status == "pending",
-                        HitlDecision.drone_id == event.drone_id,
-                        HitlDecision.swarm_command_id == cmd_uuid,
-                    )
+                hitl_facade = HitlFacade(
+                    session=session,
+                    user={"sub": "system-vision", "scope": "hitl:decide"},
+                    graph_client=memgraph_client,
                 )
-                if existing.scalar_one_or_none() is None:
-                    snap_url = (
-                        f"/api/v1/analytics/detections/{event.event_id}/snapshot"
-                        f"?project_id={event.project_id}"
-                    )
-                    session.add(
-                        HitlDecision(
-                            id=uuid.uuid4(),
-                            project_id=event.project_id,
-                            swarm_command_id=cmd_uuid,
-                            commander_id="system-vision",
-                            decision="pending",
-                            action_summary=(
-                                f"Target '{event.target_class}' detected by {event.drone_id} "
-                                f"(conf={float(event.confidence or 0.0):.2f}) — confirm engagement"
-                            ),
-                            timeout_seconds=120,
-                            status="pending",
-                            is_threat_override=False,
-                            drone_id=event.drone_id,
-                            detection_event_id=str(event.event_id),
-                            snapshot_url=snap_url,
-                            target_class=event.target_class,
-                            confidence=event.confidence,
-                        )
-                    )
+                created = await hitl_facade.record_detection_hitl_request(
+                    project_id=event.project_id,
+                    swarm_id=str(event.swarm_id),
+                    drone_id=event.drone_id,
+                    command_id=cmd_uuid,
+                    detection_event_id=str(event.event_id),
+                    snapshot_uri=str(event.snapshot_uri),
+                    target_class=event.target_class,
+                    confidence=event.confidence,
+                )
+                if created is not None:
                     await session.commit()
 
     async def _handle_corridor_survey_event(event) -> None:
@@ -111,6 +95,10 @@ async def lifespan(app: FastAPI):
                 raise
 
     compactor = getattr(app.state, "parquet_compactor", None) or ParquetCompactor(minio_store=minio_store)
+    event_compactor = getattr(app.state, "event_compactor", None) or UnifiedEventCompactor(
+        session_factory=async_session,
+        minio_store=minio_store,
+    )
     ingestor = getattr(app.state, "telemetry_ingestor", None) or TelemetryIngestor(
         live_store=live_store,
         compactor=compactor,
@@ -123,9 +111,11 @@ async def lifespan(app: FastAPI):
     app.state.minio_store = minio_store
     app.state.memgraph_client = memgraph_client
     app.state.parquet_compactor = compactor
+    app.state.event_compactor = event_compactor
     app.state.telemetry_ingestor = ingestor
 
     compactor.start()
+    event_compactor.start()
     ingestor.start()
 
     temporal_worker_task: asyncio.Task | None = None
@@ -176,6 +166,7 @@ async def lifespan(app: FastAPI):
             pass
     await ingestor.stop()
     await compactor.stop()
+    await event_compactor.stop()
     await memgraph_client.close()
     logger.info("Shutting down Intent Swarm Commander.")
 

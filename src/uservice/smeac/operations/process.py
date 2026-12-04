@@ -105,6 +105,9 @@ async def parse_smeac_activity(input: ProcessSmeacInput) -> dict:
             linked_survey = surveys_by_cmd.get(r.id)
             commands.append({
                 "id": str(r.id),
+                "order_id": input.order_id,
+                "project_id": input.project_id,
+                "swarm_id": input.swarm_instance_id,
                 "mission_type": str(r.mission_type.value if hasattr(r.mission_type, "value") else r.mission_type),
                 "formation_type": str(r.formation_type.value if hasattr(r.formation_type, "value") else r.formation_type),
                 "target_area": target,
@@ -122,11 +125,45 @@ async def parse_smeac_activity(input: ProcessSmeacInput) -> dict:
 
 @activity.defn(name="safety_check_activity")
 async def safety_check_activity(cmd: dict) -> list[dict]:
-    """Validate command safety bounds (altitude / drone count)."""
+    """Validate command safety bounds (altitude / drone count) and log safety_verdict outbox."""
     violations = []
     alt = float(cmd.get("altitude_m") or 0.0)
     if alt < 0.0 or alt > 500.0:
         violations.append({"severity": "error", "message": f"Altitude {alt}m out of safe bounds [0, 500]"})
+
+    order_id = cmd.get("order_id")
+    if order_id:
+        import src.uservice.database.engine as db_engine
+        from src.uservice.analytics.operations.event_compactor import enqueue_outbox_event
+
+        verdict = "blocked" if violations else ("warned" if cmd.get("warnings") else "passed")
+        payload_data: dict = {
+            "verdict": verdict,
+            "violations": violations,
+            "altitude_m": alt,
+        }
+        for key in ("ruleset_hash", "ir_hash", "proof_ref"):
+            if cmd.get(key) is not None:
+                payload_data[key] = cmd[key]
+
+        async with db_engine.async_session() as session:
+            enqueue_outbox_event(
+                session,
+                project_id=str(cmd.get("project_id") or "default-theater"),
+                swarm_id=str(cmd["swarm_id"]) if cmd.get("swarm_id") else None,
+                drone_id=str(cmd["drone_id"]) if cmd.get("drone_id") else None,
+                category="verdict",
+                event_type="safety_verdict",
+                actor_id="temporal-safety-activity",
+                actor_type="system",
+                order_id=str(order_id),
+                command_id=str(cmd["id"]) if cmd.get("id") else None,
+                survey_id=str(cmd["survey_id"]) if cmd.get("survey_id") else None,
+                summary=f"Safety gate verdict={verdict} (alt={alt}m)",
+                payload=payload_data,
+            )
+            await session.commit()
+
     return violations
 
 
@@ -135,7 +172,8 @@ async def dispatch_edge_mission_activity(payload: dict) -> dict:
     """Dispatch extracted waypoints to the edge node and mark the SMEAC order executed."""
     import httpx
     from sqlalchemy import select, update
-    from src.uservice.database.engine import async_session
+    import src.uservice.database.engine as db_engine
+    from src.uservice.analytics.operations.event_compactor import enqueue_outbox_event
     from src.uservice.smeac.models.storage.smeac import SmeacOrder
     from src.uservice.swarm.models.storage.instance import SwarmInstance
 
@@ -146,7 +184,7 @@ async def dispatch_edge_mission_activity(payload: dict) -> dict:
     commands = payload.get("commands", [])
 
     if not endpoint_url:
-        async with async_session() as session:
+        async with db_engine.async_session() as session:
             res = await session.execute(
                 select(SwarmInstance.endpoint_url).where(SwarmInstance.id == uuid.UUID(swarm_id))
             )
@@ -248,15 +286,39 @@ async def dispatch_edge_mission_activity(payload: dict) -> dict:
 
     order_uuid = uuid.UUID(order_id)
     for attempt in range(5):
-        async with async_session() as session:
+        async with db_engine.async_session() as session:
             result = await session.execute(
                 update(SmeacOrder)
                 .where(SmeacOrder.id == order_uuid)
                 .values(status="executed")
             )
-            await session.commit()
-            if result.rowcount and result.rowcount > 0:
-                break
+            if (result.rowcount and result.rowcount > 0) or attempt == 4:
+                target_cmds = commands if commands else [{"id": None, "mission_type": "mission"}]
+                for cmd in target_cmds:
+                    enqueue_outbox_event(
+                        session,
+                        project_id=project_id,
+                        swarm_id=str(swarm_id),
+                        drone_id=cmd.get("lead_scout_drone_id"),
+                        category="command",
+                        event_type="command_dispatched",
+                        actor_id="temporal-dispatch-activity",
+                        actor_type="system",
+                        order_id=str(order_id),
+                        command_id=str(cmd["id"]) if cmd.get("id") else None,
+                        survey_id=str(cmd["survey_id"]) if cmd.get("survey_id") else None,
+                        summary=f"Dispatched {str(cmd.get('mission_type') or 'mission').upper()} command to swarm {swarm_id}",
+                        payload={
+                            "endpoint_url": endpoint_url,
+                            "waypoint_count": len(waypoints),
+                            "mission_type": cmd.get("mission_type"),
+                        },
+                    )
+                await session.commit()
+                if result.rowcount and result.rowcount > 0:
+                    break
+            else:
+                await session.commit()
         await asyncio.sleep(0.3)
 
     return {"status": "executed", "waypoint_count": len(waypoints), "endpoint_url": endpoint_url}

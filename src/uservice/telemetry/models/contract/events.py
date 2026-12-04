@@ -28,8 +28,20 @@ class SwarmTelemetryEvent(BaseModel):
     schema_version: str = "1.0"
     event_id: uuid.UUID = Field(default_factory=uuid.uuid4)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    ingested_at: datetime | None = None
     project_id: str = Field(default="default-theater", min_length=1, max_length=64)
     swarm_id: str = Field(..., min_length=1)
+
+    def with_ingested_now(self) -> "SwarmTelemetryEvent":
+        """Return a copy with UTC ingested_at stamped if missing, or normalized to UTC."""
+        if self.ingested_at is None:
+            return self.model_copy(update={"ingested_at": datetime.now(timezone.utc)})
+        dt = (
+            self.ingested_at.replace(tzinfo=timezone.utc)
+            if self.ingested_at.tzinfo is None
+            else self.ingested_at.astimezone(timezone.utc)
+        )
+        return self.model_copy(update={"ingested_at": dt})
     drone_id: str = Field(..., min_length=1)
     metric_type: MetricType
     lat: float = Field(..., ge=-90.0, le=90.0)

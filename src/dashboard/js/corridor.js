@@ -151,6 +151,9 @@
     }
 
     async function refresh() {
+        if (window.ReplayController && typeof window.ReplayController.isActive === "function" && window.ReplayController.isActive()) {
+            return;
+        }
         if (!_swarmId || !window.ApiClient || typeof window.ApiClient.fetchCorridorSurveys !== "function") {
             return;
         }
@@ -158,6 +161,9 @@
             return;
         }
         const { surveys } = await window.ApiClient.fetchCorridorSurveys(_swarmId);
+        if (window.ReplayController && typeof window.ReplayController.isActive === "function" && window.ReplayController.isActive()) {
+            return;
+        }
         _surveys = Array.isArray(surveys) ? surveys : [];
         updateSelector(_surveys);
 
@@ -203,9 +209,15 @@
     }
 
     async function refreshSelectedReport() {
+        if (window.ReplayController && typeof window.ReplayController.isActive === "function" && window.ReplayController.isActive()) {
+            return;
+        }
         if (!_swarmId || !_selectedSurveyId) return;
         try {
             const report = await window.ApiClient.fetchCorridorSurveyReport(_swarmId, _selectedSurveyId);
+            if (window.ReplayController && typeof window.ReplayController.isActive === "function" && window.ReplayController.isActive()) {
+                return;
+            }
             _activeReport = report;
             renderReport(report);
         } catch (err) {
@@ -260,11 +272,16 @@
         if (!report) return;
         const terminalPhases = new Set(["completed", "completed_holding", "impassable_start", "emergency_hold"]);
         const isTerminal = terminalPhases.has(report.phase);
+        const inReplay = Boolean(
+            window.ReplayController
+            && typeof window.ReplayController.isActive === "function"
+            && window.ReplayController.isActive()
+        );
 
         const recallBtn = document.getElementById("btn-corridor-recall");
         const abortBtn = document.getElementById("btn-corridor-emergency-abort");
-        if (recallBtn) recallBtn.disabled = isTerminal || report.phase === "returning";
-        if (abortBtn) abortBtn.disabled = isTerminal;
+        if (recallBtn) recallBtn.disabled = inReplay || isTerminal || report.phase === "returning";
+        if (abortBtn) abortBtn.disabled = inReplay || isTerminal;
 
         renderBanner(report);
         renderTopDownPlan(report);
@@ -542,10 +559,48 @@
         container.replaceChildren(...cards);
     }
 
+    function renderReplayState(surveys = [], cursorMs = null) {
+        if (!Array.isArray(surveys) || surveys.length === 0) {
+            renderEmpty();
+            return;
+        }
+        const srv = surveys[0];
+        const filterByTs = (items, tsField) => {
+            if (!Number.isFinite(cursorMs)) return Array.isArray(items) ? items : [];
+            return (items || []).filter((item) => {
+                const rawTs = item && item[tsField];
+                if (!rawTs) return true;
+                const ms = Date.parse(String(rawTs));
+                return !Number.isFinite(ms) || ms <= cursorMs;
+            });
+        };
+
+        const filteredPath = filterByTs(srv.discovered_path, "timestamp");
+        const filteredSnaps = filterByTs(srv.snapshots, "captured_at");
+        const filteredFindings = filterByTs(srv.findings, "detected_at");
+        const filteredBranches = filterByTs(srv.unexplored_branches, "detected_at");
+        const filteredDecisions = filterByTs(srv.decisions, "created_at");
+        const lastDist = filteredPath.length > 0
+            ? Number(filteredPath[filteredPath.length - 1].cumulative_distance_m || srv.surveyed_distance_m || 0)
+            : (filteredSnaps.length > 0 ? Number(filteredSnaps[filteredSnaps.length - 1].cumulative_distance_m || 0) : 0);
+
+        const syntheticReport = {
+            ...srv,
+            surveyed_distance_m: Number.isFinite(cursorMs) ? lastDist : srv.surveyed_distance_m,
+            discovered_path: filteredPath,
+            snapshots: filteredSnaps,
+            findings: filteredFindings,
+            unexplored_branches: filteredBranches,
+            decisions: filteredDecisions
+        };
+        renderReport(syntheticReport);
+    }
+
     window.CorridorController = {
         init,
         setSwarm,
         refresh,
         renderReport,
+        renderReplayState,
     };
 })();

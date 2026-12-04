@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 import uuid
 
@@ -19,11 +20,14 @@ from src.uservice.corridor.operations.survey_service import (
     assemble_corridor_report,
     fetch_verified_snapshot_bytes,
     forward_override_to_edge,
+    get_replay_snapshot_storage_uri,
     get_snapshot_storage_uri,
     get_survey_for_swarm,
+    list_replay_corridor_overlays,
     list_swarm_surveys,
     resolve_swarm_edge_endpoint,
 )
+from src.uservice.security.jwt import verify_scope
 
 
 class CorridorFacade(DomainFacade):
@@ -47,6 +51,46 @@ class CorridorFacade(DomainFacade):
     ) -> "CorridorFacade":
         return cls(session=session, user=user, minio_store=minio_store)
 
+    def _require_any_scope(self, *scopes: str) -> None:
+        if any(verify_scope(self.user, s) for s in scopes):
+            return
+        raise PermissionError(f"Missing required scope: one of {list(scopes)}")
+
+    async def list_replay_overlays(
+        self,
+        *,
+        project_id: str,
+        swarm_id: uuid.UUID | None = None,
+        from_ts: datetime | None = None,
+        to_ts: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """List corridor overlays authorized for Replay (`analytics:read` or `swarm:read`)."""
+        self._require_any_scope("analytics:read", "swarm:read")
+        return await list_replay_corridor_overlays(
+            self.session,
+            project_id=project_id,
+            swarm_id=swarm_id,
+            from_ts=from_ts,
+            to_ts=to_ts,
+        )
+
+    async def get_snapshot_image_for_replay(
+        self,
+        *,
+        project_id: str,
+        survey_id: uuid.UUID,
+        snapshot_id: uuid.UUID,
+    ) -> bytes:
+        """Fetch verified JPEG snapshot bytes for Replay BFF (`analytics:read` or `swarm:read`)."""
+        self._require_any_scope("analytics:read", "swarm:read")
+        survey, uri = await get_replay_snapshot_storage_uri(
+            self.session,
+            project_id=project_id,
+            survey_id=survey_id,
+            snapshot_id=snapshot_id,
+        )
+        return await fetch_verified_snapshot_bytes(self.minio_store, survey=survey, uri=uri)
+
     async def list_surveys(
         self,
         *,
@@ -55,8 +99,11 @@ class CorridorFacade(DomainFacade):
     ) -> list[CorridorSurveyListItem]:
         """List corridor surveys for a swarm (`swarm:read`)."""
         self.require_scope("swarm:read")
+        resolved_project = project_id or self.user.get("project_id")
+        if resolved_project:
+            self.assert_project_access(str(resolved_project))
         return await list_swarm_surveys(
-            self.session, swarm_id=swarm_id, project_id=project_id
+            self.session, swarm_id=swarm_id, project_id=resolved_project
         )
 
     async def get_survey_report(
@@ -68,8 +115,11 @@ class CorridorFacade(DomainFacade):
     ) -> CorridorIntelligenceReport:
         """Assemble full `CorridorIntelligenceReport` enforcing swarm/project ownership (`swarm:read`)."""
         self.require_scope("swarm:read")
+        resolved_project = project_id or self.user.get("project_id")
+        if resolved_project:
+            self.assert_project_access(str(resolved_project))
         return await assemble_corridor_report(
-            self.session, swarm_id=swarm_id, survey_id=survey_id, project_id=project_id
+            self.session, swarm_id=swarm_id, survey_id=survey_id, project_id=resolved_project
         )
 
     async def get_snapshot_image(
@@ -82,12 +132,15 @@ class CorridorFacade(DomainFacade):
     ) -> bytes:
         """Fetch verified JPEG snapshot bytes from MinIO via authenticated BFF ownership checks (`swarm:read`)."""
         self.require_scope("swarm:read")
+        resolved_project = project_id or self.user.get("project_id")
+        if resolved_project:
+            self.assert_project_access(str(resolved_project))
         survey, uri = await get_snapshot_storage_uri(
             self.session,
             swarm_id=swarm_id,
             survey_id=survey_id,
             snapshot_id=snapshot_id,
-            project_id=project_id,
+            project_id=resolved_project,
         )
         return await fetch_verified_snapshot_bytes(self.minio_store, survey=survey, uri=uri)
 

@@ -49,7 +49,7 @@ class MinioStore:
         access_key: str | None = None,
         secret_key: str | None = None,
         s3_client: Any = None,
-        timeout_s: float = 5.0,
+        timeout_s: float = 15.0,
     ) -> None:
         self.endpoint_url = endpoint_url or os.getenv("MINIO_ENDPOINT", "http://localhost:9000")
         self.access_key = (
@@ -88,6 +88,7 @@ class MinioStore:
                     s3={"addressing_style": "path"},
                     connect_timeout=self.timeout_s,
                     read_timeout=self.timeout_s,
+                    max_pool_connections=32,
                     retries={"max_attempts": 1},
                 ),
             )
@@ -162,28 +163,70 @@ class MinioStore:
 
         return await asyncio.to_thread(_get)
 
-    async def list_objects(self, bucket: str, prefix: str = "") -> list[str]:
-        """List all object keys inside a bucket matching prefix."""
+    async def _list_v2_pages(
+        self,
+        bucket: str,
+        prefix: str = "",
+        *,
+        delimiter: str | None = None,
+        max_keys: int | None = None,
+    ) -> tuple[list[str], list[str]]:
         if prefix:
             validate_object_key(prefix.rstrip("/") or prefix)
         client = self._get_client()
 
-        def _list() -> list[str]:
+        def _list() -> tuple[list[str], list[str]]:
             try:
                 keys: list[str] = []
+                prefixes: list[str] = []
                 continuation: str | None = None
                 while True:
                     kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+                    if delimiter is not None:
+                        kwargs["Delimiter"] = delimiter
                     if continuation:
                         kwargs["ContinuationToken"] = continuation
+                    if max_keys is not None:
+                        remaining = max_keys - len(keys)
+                        if remaining <= 0:
+                            break
+                        kwargs["MaxKeys"] = remaining
                     resp = client.list_objects_v2(**kwargs)
                     for item in resp.get("Contents", []):
                         keys.append(item["Key"])
+                    for pfx_item in resp.get("CommonPrefixes", []):
+                        pfx = pfx_item.get("Prefix")
+                        if pfx and pfx not in prefixes:
+                            prefixes.append(pfx)
+                    if max_keys is not None and len(keys) >= max_keys:
+                        keys = keys[:max_keys]
+                        break
                     if not resp.get("IsTruncated"):
                         break
                     continuation = resp.get("NextContinuationToken")
-                return keys
+                return keys, sorted(prefixes)
             except (BotoCoreError, ClientError, OSError) as exc:
                 raise MinioUnavailableError(f"MinIO list_objects failed: {exc}") from exc
 
         return await asyncio.to_thread(_list)
+
+    async def list_objects(
+        self,
+        bucket: str,
+        prefix: str = "",
+        *,
+        max_keys: int | None = None,
+    ) -> list[str]:
+        """List object keys inside a bucket matching prefix, optionally capped by max_keys."""
+        keys, _ = await self._list_v2_pages(bucket, prefix, max_keys=max_keys)
+        return keys
+
+    async def list_prefixes(
+        self,
+        bucket: str,
+        prefix: str = "",
+        delimiter: str = "/",
+    ) -> list[str]:
+        """List immediate child key prefixes inside a bucket via S3 Delimiter grouping."""
+        _, prefixes = await self._list_v2_pages(bucket, prefix, delimiter=delimiter)
+        return prefixes

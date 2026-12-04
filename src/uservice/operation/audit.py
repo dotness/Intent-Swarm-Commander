@@ -24,6 +24,7 @@ class AuditEventType(str, enum.Enum):
     SWARM_TERMINATED = "swarm_terminated"
     COMMAND_EXECUTED = "command_executed"
     COMMAND_FAILED = "command_failed"
+    AAR_BUNDLE_EXPORTED = "aar_bundle_exported"
 
 
 class ActorType(str, enum.Enum):

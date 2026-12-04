@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.uservice.analytics.facade.analytics import AnalyticsFacade
+from src.uservice.analytics.operations.event_compactor import enqueue_outbox_event
 from src.uservice.base.agent import AgentContext
 from src.uservice.base.errors import ResourceDoesNotExist, ValidationError
 from src.uservice.base.facade.base import DomainFacade
@@ -125,6 +126,7 @@ class SmeacFacade(DomainFacade):
         order_id = uuid.uuid4()
         now = datetime.now(timezone.utc)
         project_id = getattr(body, "project_id", None) or "default-theater"
+        self.assert_project_access(project_id)
 
         swarm_row = await self.session.get(SwarmInstance, swarm_id)
         if swarm_row is None or swarm_row.project_id != project_id:
@@ -155,6 +157,21 @@ class SmeacFacade(DomainFacade):
         )
         self.session.add(order_record)
         await self.session.flush()
+        commander_id = str(self.user.get("sub", "unknown"))
+        enqueue_outbox_event(
+            self.session,
+            project_id=project_id,
+            swarm_id=str(swarm_id),
+            category="order",
+            event_type="smeac_submitted",
+            actor_id=commander_id,
+            actor_type="commander",
+            source_ts=now,
+            ingest_ts=now,
+            order_id=str(order_id),
+            summary=f"SMEAC order submitted by {commander_id}: {body.mission[:120]}",
+            payload={"mission": body.mission, "execution": body.execution},
+        )
 
         # 2. Translate SMEAC intent via Gemini LLM agent (no regex fallback)
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -279,6 +296,28 @@ class SmeacFacade(DomainFacade):
                 )
                 await self.session.flush()
 
+            enqueue_outbox_event(
+                self.session,
+                project_id=project_id,
+                swarm_id=str(swarm_id),
+                drone_id=lead_scout_drone_id,
+                category="command",
+                event_type="command_generated",
+                actor_id="agent-smeac-translator",
+                actor_type="agent",
+                order_id=str(order_id),
+                command_id=str(cmd_record.id),
+                survey_id=str(survey_id) if survey_id else None,
+                summary=f"Generated {m_type.value.upper()} command ({stored_drone_count} drones)",
+                payload={
+                    "mission_type": m_type.value,
+                    "formation_type": f_type.value,
+                    "altitude_m": cmd_altitude,
+                    "drone_count": stored_drone_count,
+                    "is_high_impact": bool(cmd_record.is_high_impact),
+                },
+            )
+
             formatted_cmds.append({
                 "id": cmd_record.id,
                 "mission_type": m_type.value,
@@ -365,6 +404,26 @@ class SmeacFacade(DomainFacade):
             pending_hitl_id = uuid.UUID(str(hitl_res["decision_id"]))
             order_record.status = "pending_hitl"
 
+        verdict_val = "threat_conflict" if all_conflicts else "passed"
+        enqueue_outbox_event(
+            self.session,
+            project_id=project_id,
+            swarm_id=str(swarm_id),
+            category="verdict",
+            event_type="safety_verdict",
+            actor_id="guardian-threat-gate",
+            actor_type="system",
+            order_id=str(order_id),
+            command_id=str(formatted_cmds[0]["id"]),
+            survey_id=str(formatted_cmds[0]["survey_id"]) if formatted_cmds[0].get("survey_id") else None,
+            summary=f"Threat gate verdict={verdict_val} ({len(all_conflicts)} conflicts)",
+            payload={
+                "verdict": verdict_val,
+                "threat_conflicts": all_conflicts,
+                "requires_hitl": bool(pending_hitl_id is not None),
+            },
+        )
+
         await self.session.flush()
 
         # 4. Schedule workflow via Operation wrapper (no graceful bypass)
@@ -382,6 +441,9 @@ class SmeacFacade(DomainFacade):
                 {
                     **c,
                     "id": str(c["id"]),
+                    "order_id": str(order_id),
+                    "project_id": project_id,
+                    "swarm_id": str(swarm_id),
                     "survey_id": str(c["survey_id"]) if c.get("survey_id") else None,
                 }
                 for c in formatted_cmds
@@ -417,10 +479,11 @@ class SmeacFacade(DomainFacade):
         # 1. Enforce RBAC
         self.require_scope("smeac:read")
         
-        # 2. Fetch from DB & enforce swarm ownership
+        # 2. Fetch from DB & enforce swarm + project ownership
         record = await self.session.get(SmeacOrder, order_id)
         if not record or record.swarm_instance_id != swarm_id:
             raise ResourceDoesNotExist(f"Order {order_id} not found for swarm {swarm_id}")
+        self.assert_project_access(record.project_id)
 
         formatted_cmds = []
         command_ids: list[uuid.UUID] = []
@@ -494,11 +557,8 @@ class SmeacFacade(DomainFacade):
     ) -> tuple[SmeacDraftData, dict[str, Any]]:
         """Read-only RAG drafting for commander review (never persists or starts Temporal)."""
         self.require_scope("smeac:create")
+        self.assert_project_access(body.project_id)
 
-        read_user = {
-            **self.user,
-            "scope": f"{self.user.get('scope', '')} threat:read analytics:read".strip(),
-        }
         threats_data = None
         targets_data = None
         aar_summary = None
@@ -506,7 +566,7 @@ class SmeacFacade(DomainFacade):
         if body.include_threat_context:
             t_facade = ThreatFacade(
                 session=self.session,
-                user=read_user,
+                user=self.user,
                 graph_client=self.graph_client,
             )
             threats_data = await t_facade.list_threats(project_id=body.project_id)
@@ -515,7 +575,7 @@ class SmeacFacade(DomainFacade):
         if body.include_aar_context:
             a_facade = AnalyticsFacade(
                 session=self.session,
-                user=read_user,
+                user=self.user,
                 minio_store=minio_store,
                 graph_client=self.graph_client,
             )
